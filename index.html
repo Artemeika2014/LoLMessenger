@@ -730,36 +730,62 @@ async function encRaw(key,bytes){const iv=crypto.getRandomValues(new Uint8Array(
 async function decRaw(key,o){return crypto.subtle.decrypt({name:"AES-GCM",iv:unb64(o.iv)},key,unb64(o.ct))}
 
 /* ---------- chat keys ---------- */
-async function groupKey(chatId){
+async function groupKey(chatId,noCreate){
   const ref=db.collection("chats").doc(chatId),c=(await ref.get()).data()||{},gk=c.gk||{},owner=c.ownerId;
   let raw=null;
   const ownerPub=await pubOf(owner);
   if(gk[me.uid]&&ownerPub){try{raw=await decRaw(await pairKey(ownerPub),gk[me.uid])}catch{}}
-  if(!raw&&me.uid===owner){raw=crypto.getRandomValues(new Uint8Array(32)).buffer}
+  if(!raw&&me.uid===owner&&!noCreate){raw=crypto.getRandomValues(new Uint8Array(32)).buffer}
   if(!raw)return null;
   if(me.uid===owner){
     const add={};
     for(const u of c.participants||[]){
-      if(gk[u]&&raw)continue;
+      if(gk[u])continue;
       const p=await pubOf(u);if(p)add[`gk.${u}`]=await encRaw(await pairKey(p),raw);
     }
     if(Object.keys(add).length)try{await ref.update(add)}catch(e){console.warn(e)}
   }
   return crypto.subtle.importKey("raw",raw,"AES-GCM",false,["encrypt","decrypt"]);
 }
+/* ключ чата, выданный шифратором: chats/{id}.ck = {eph, w:{uid:{iv,ct,from}}} */
+async function ckKey(chatId,c){
+  const ck=c.ck,w=ck&&ck.w&&ck.w[me.uid];if(!w)return null;
+  try{
+    const from=w.from==="eph"?ck.eph:await pubOf(w.from);if(!from)return null;
+    const raw=await decRaw(await pairKey(from),w);
+    const add={};
+    for(const u of c.participants||[]){
+      if(ck.w[u])continue;
+      const p=await pubOf(u);if(p)add[`ck.w.${u}`]={...await encRaw(await pairKey(p),raw),from:me.uid};
+    }
+    if(Object.keys(add).length)try{await db.collection("chats").doc(chatId).update(add)}catch{}
+    return crypto.subtle.importKey("raw",raw,"AES-GCM",false,["encrypt","decrypt"]);
+  }catch{return null}
+}
 async function keyFor(chatId,info){
   if(!priv)return null;
-  if(keys.has(chatId))return keys.get(chatId);
-  let k=null;
-  if(info.isGroup)k=await groupKey(chatId);
-  else{const o=(info.participants||[]).find(u=>u!==me.uid);const p=o&&await pubOf(o);if(p)k=await pairKey(p)}
-  if(k)keys.set(chatId,k);return k;
+  const hit=keys.get(chatId);if(hit)return hit;
+  const c=(await db.collection("chats").doc(chatId).get()).data()||{};
+  const ck=await ckKey(chatId,c);
+  let lg=null;
+  try{
+    if(info.isGroup)lg=await groupKey(chatId,!!ck);
+    else{const o=(info.participants||c.participants||[]).find(u=>u!==me.uid);const p=o&&await pubOf(o);if(p)lg=await pairKey(p)}
+  }catch{}
+  const all=[ck,lg].filter(Boolean);if(!all.length)return null;
+  const r={primary:all[0],all};keys.set(chatId,r);return r;
 }
 function curInfo(){return currentChatIsGroup?{isGroup:true}:{isGroup:false,participants:[me.uid,peer?.uid]}}
-async function encText(chatId,t,info){const k=await keyFor(chatId,info||curInfo());return k?encRaw(k,TE.encode(t)):null}
+async function encText(chatId,t,info){const k=await keyFor(chatId,info||curInfo());return k?encRaw(k.primary,TE.encode(t)):null}
+const retryAt=new Map();
 async function decText(chatId,o,info){
-  const k=await keyFor(chatId,info||curInfo());if(!k)return null;
-  try{return TD.decode(await decRaw(k,o))}catch{return null}
+  for(let i=0;i<2;i++){
+    const k=await keyFor(chatId,info||curInfo());if(!k)return null;
+    for(const key of k.all){try{return TD.decode(await decRaw(key,o))}catch{}}
+    if(Date.now()-(retryAt.get(chatId)||0)<30000)return null;
+    retryAt.set(chatId,Date.now());keys.delete(chatId);
+  }
+  return null;
 }
 
 /* ---------- API used by patched app code ---------- */
@@ -784,7 +810,7 @@ window.lolE2EE={
       const chats=await db.collection("chats").where("participants","array-contains",me.uid).get();
       for(const c of chats.docs){
         const d=c.data(),info={isGroup:!!d.isGroup,participants:d.participants};
-        const key=await keyFor(c.id,info);if(!key)continue;
+        const kk=await keyFor(c.id,info);if(!kk)continue;const key=kk.primary;
         let n=0;
         for(const sub of ["messages","important"]){
           const snap=await c.ref.collection(sub).get();
