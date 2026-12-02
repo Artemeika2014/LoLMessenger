@@ -803,7 +803,27 @@ async function decText(chatId,o,info){
 }
 
 /* ---------- push (Worker без доступа к Firestore) ---------- */
-const PUSH_URL="https://lol-messenger-push.artemkakuz02.workers.dev/",sentPush=new Set();
+/* Адреса Worker по порядку. Запасные копии добавляй сюда (код Worker не меняется). */
+const PUSH_URLS=[
+  "https://lol-messenger-push.artemkakuz02.workers.dev/",
+  // "https://lol-messenger-push-2.ТВОЙ-САБДОМЕН.workers.dev/",
+  // "https://ТВОЙ-ПРОЕКТ.deno.dev/",
+];
+const sentPush=new Set(),downAt=new Map();
+async function postPush(payload){
+  const isDown=u=>Date.now()-(downAt.get(u)||0)<120000;
+  const order=[...PUSH_URLS.filter(u=>!isDown(u)),...PUSH_URLS.filter(isDown)];
+  for(const u of order){
+    const ctl=new AbortController(),t=setTimeout(()=>ctl.abort(),6000);
+    try{
+      const r=await fetch(u,{method:"POST",headers:{"Content-Type":"application/json"},body:payload,signal:ctl.signal,keepalive:true});
+      clearTimeout(t);
+      if(r.ok||(r.status>=400&&r.status<500&&r.status!==429))return true;
+      downAt.set(u,Date.now());
+    }catch{clearTimeout(t);downAt.set(u,Date.now())}
+  }
+  return false;
+}
 window.lolPushSend=async function(chatId,msgId){
   try{
     if(!me||!chatId||!msgId||sentPush.has(msgId))return;sentPush.add(msgId);
@@ -822,7 +842,8 @@ window.lolPushSend=async function(chatId,msgId){
     const title=c.isGroup?`${nick} • ${(c.groupName||"Группа").slice(0,40)}`:nick;
     const body=m.isSticker?"📷 Стикер":(m.isTrack||m.type==="track")?"🎵 Музыка":"Новое сообщение";
     const token=await firebase.auth().currentUser.getIdToken();
-    await fetch(PUSH_URL,{method:"POST",headers:{"Content-Type":"application/json"},keepalive:true,body:JSON.stringify({token,chatId,messageId:msgId,recipients:rec,title,body,isGroup:!!c.isGroup,appUrl:location.origin+location.pathname.replace(/[^\/]*$/,"")})});
+    const payload=JSON.stringify({token,chatId,messageId:msgId,recipients:rec,title,body,isGroup:!!c.isGroup,appUrl:location.origin+location.pathname.replace(/[^\/]*$/,"")});
+    if(!await postPush(payload))setTimeout(()=>postPush(payload),30000);
   }catch(e){console.warn("push",e)}
 };
 
